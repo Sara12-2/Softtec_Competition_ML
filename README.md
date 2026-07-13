@@ -1,181 +1,156 @@
-# 🚑 Softtec 2026 ML Competition – High-Cost Patient Prediction
+# 🏥 High-Cost Patient Prediction — Softtec 2026 ML Competition
 
-## 📌 Overview
+Predicting which health-plan members will become **high-cost patients (>$30,000 in medical costs)** next year, using historical claims, diagnosis, procedure, and demographic data.
 
-This project was developed for the **Softtec 2026 Machine Learning Competition (FAST NUCES Lahore)**.
-
-The objective is to predict whether a healthcare member will incur **high medical costs (> $30,000)** in the **next calendar year**, using historical administrative healthcare data.
-
-The dataset consists of **multi-table longitudinal records**, including claims (CPT, DRG, ICD), utilization patterns, and demographic information.
+Built for the **Softtec 2026 ML Competition** hosted at **FAST NUCES, Lahore Campus**.
 
 ---
 
-## 🎯 Problem Definition
+## 📌 Problem Statement
 
-**Task:** Binary Classification  
+Healthcare payers need to identify members who are likely to incur high medical costs *before* those costs happen — so care management teams can intervene early with proactive outreach and reduce downstream spending.
 
-- **Positive Class (High Cost):**  
-  `HighCostLabel = 1` if `NEXT_YEAR_COST > 30,000`
+**Task:** Binary classification — predict `HighCostLabel` (1 = will cost more than **$30,000** next year, 0 = otherwise) for each health plan member.
 
-- **Negative Class (Low Cost):**  
-  `HighCostLabel = 0` if `NEXT_YEAR_COST ≤ 30,000`
-
-### Label Construction
-- `NEXT_YEAR_COST`: Total healthcare cost in year **Y+1**
-- Labels are derived from this value using the $30k threshold
+**Why it's hard:** Only **11.18%** of members in the training data are high-cost — a significant class imbalance that makes recall (catching the actually-expensive members) much harder than raw accuracy.
 
 ---
 
-## ⏱️ Prediction Unit (Temporal Setup)
+## 📊 Dataset
 
-Predictions are made at the **member-year level**, using only:
+The competition data is split across 5 linked tables, joined on `Member_Key`:
 
-- `MONTH = -1` → yearly aggregated record  
-- `MONTH = 12` → year-end snapshot  
+| File | Description |
+|---|---|
+| `main_df` | Core member record — costs, visit counts, admissions, HCC risk scores, `NEXT_YEAR_COST` (training target source) |
+| `drg_df` | Diagnosis Related Group codes per claim |
+| `cpt_df` | CPT procedure codes per claim |
+| `icd_df` | ICD diagnosis codes per claim |
+| `dob_df` | Member date of birth and gender |
 
-⚠️ Other months are excluded to maintain correct alignment with next-year labels.
+**Training set:** 109,562 samples (after filtering) · **Test set:** 12,387 samples
 
----
-
-## 🚫 Leakage Prevention
-
-- Only **historical data available before prediction year** is used  
-- Future-dependent variables are excluded  
-- Consistent filtering ensures **one-to-one mapping between features and labels**
-
----
-
-## 📊 Evaluation Metrics
-
-| Metric | Description |
-|--------|------------|
-| **F1 Score (Primary)** | Balance of precision & recall (minority class focus) |
-| Recall | Ability to identify true high-cost members |
-| Precision | Accuracy of high-cost predictions |
-| ROC-AUC | Overall ranking performance |
-| PR-AUC | Performance on imbalanced data |
-
-> ✅ Final ranking is based on **F1 Score (positive class)**
+Only records from `MONTH = -1` or `MONTH = 12` are kept — these snapshots were found to be the strongest predictors of next-year cost.
 
 ---
 
-## 🗂️ Data Description
+## 🧠 Approach
 
-| Dataset | Granularity |
-|--------|------------|
-| `main_df` | Member × time (YEAR, MONTH, cost, utilization) |
-| `cpt_df` | Procedure-level events |
-| `drg_df` | Claim-level DRG records |
-| `icd_df` | Diagnosis-level events |
-| `dob_df` | Member-level demographics |
+### 1. Target Construction
+```python
+HighCostLabel = 1 if NEXT_YEAR_COST > $30,000 else 0
+```
 
----
+### 2. Feature Engineering (336 final features)
 
-## 🔀 Train / Test Split
+**Medical code aggregation** — for DRG, CPT, and ICD codes per member:
+- Total code count & count of unique codes
+- Presence flags for the top 5 most frequent codes in each category
 
-- **Training:** All years except **2024**
-- **Testing:** Year **2024** (held-out for final evaluation)
+**Cost ratios** — inpatient / ED / pharmacy spend as a share of total cost (smoothed with `+1` to avoid divide-by-zero)
 
-⚠️ Test set is treated as **fully unseen (no tuning)**
+**Code diversity** — `unique codes / total codes` per category, since a wider variety of diagnoses/procedures tends to signal more complex (and costlier) patients
 
----
+**Risk & efficiency features:**
+- Combined Member + Plan HCC (Hierarchical Condition Category) risk score
+- Cost per visit, cost per medical code
+- Interaction terms: `Cost × Unique Codes`, `Visits × HCC Score`
 
-## 🧠 Feature Engineering
+**Demographics:**
+- Age computed from date of birth (as of Jan 1, 2024)
+- 5-bin age groups (child / young adult / middle-age / senior / elderly) + `Is_Senior` flag
+- Gender one-hot flags (`Is_Male`, `Is_Female`)
 
-### 1. Medical Code Aggregation
-- Total and unique counts of CPT / DRG / ICD codes  
-- Top frequent code indicators  
-- Diversity ratios  
+### 3. Data Cleaning
+- Dropped identifier/leakage columns (`Member_Key`, `NEXT_YEAR_COST`, `Payers_key`, etc.)
+- Numeric nulls filled with column median
+- Categorical columns label-encoded
 
-### 2. Cost & Utilization Features
-- Total cost, visits, admissions  
-- Inpatient / ED / Pharmacy cost ratios  
-- Cost per visit  
-- Cost per code  
+### 4. Models — Ensemble of Gradient-Boosted Trees
 
-### 3. Interaction Features
-- Cost × utilization interactions  
-- Utilization intensity signals  
+Two models trained independently, then **averaged (soft-voting ensemble)**:
 
-### 4. Demographics
-- Age (computed dynamically)  
-- Age groups  
-- Senior flag (≥65)  
-- Gender encoding  
+| Model | Key Hyperparameters |
+|---|---|
+| **LightGBM** | 800 trees · lr 0.05 · max_depth 8 · num_leaves 31 · subsample/colsample 0.8 · L1/L2 reg 0.1 |
+| **XGBoost** | 800 trees · lr 0.05 · max_depth 8 · subsample/colsample 0.8 · L1/L2 reg 0.1 |
 
----
+Both models use `scale_pos_weight` (ratio of negative to positive class) to counter the 11% class imbalance instead of naive resampling.
 
-## 🤖 Model Approach
+```python
+ensemble_proba = (lgb_model.predict_proba(X_val)[:, 1] + xgb_model.predict_proba(X_val)[:, 1]) / 2
+```
 
-### Models Used
-- **LightGBM**
-- **XGBoost**
+### 5. Threshold Optimization
 
-### Why Gradient Boosting?
-- Strong performance on **tabular healthcare data**
-- Handles **missing values and heterogeneous features**
-- Captures **non-linear relationships**
-
-### Ensemble Strategy
-- **Soft voting (probability averaging)**  
-- Improves robustness and generalization  
+Rather than using the default 0.5 cutoff, thresholds `[0.35, 0.40, 0.45, 0.50, 0.52, 0.55]` were swept on the validation set to find the best trade-off between precision and recall — prioritizing **recall**, since missing a genuinely high-cost patient is more costly to a care-management program than a false alarm.
 
 ---
 
-## ⚖️ Handling Class Imbalance
+## 📈 Results
 
-- Positive class ≈ **11%**
-- Used:
-  - `scale_pos_weight`
-  - Threshold tuning
+| Metric | Score |
+|---|---|
+| **Validation Recall** | **0.8245** |
+| **Validation F1 Score** | 0.5634 |
+| **Optimal Threshold** | 0.35 |
+| **Features Used** | 336 |
+| **Test Predictions** | 626 high-cost (5.05%) / 11,761 low-cost (94.95%) |
 
----
-
-## 🎚️ Threshold Optimization
-
-Thresholds were tuned to improve recall (key requirement):
-
-| Threshold | F1 Score | Recall | Precision |
-|-----------|----------|--------|-----------|
-| 0.35      | 0.563    | **0.825** | 0.428 |
-| 0.40      | 0.588    | 0.786  | 0.469 |
-| 0.45      | 0.601    | 0.747  | 0.503 |
-| 0.50      | 0.613    | 0.707  | 0.541 |
-| 0.52      | 0.615    | 0.690  | 0.554 |
-| 0.55      | 0.616    | 0.661  | 0.576 |
-
-### ✅ Final Threshold: **0.35**
-- Maximizes recall  
-- Aligns with healthcare objective (identify high-risk patients)
+The low threshold (0.35) was chosen deliberately to **maximize recall** — catching over 82% of true high-cost members — which matters more for a care-intervention use case than optimizing pure F1.
 
 ---
 
-## 🧪 Validation Strategy
+## 🗂️ Project Structure
 
-- **Stratified 80/20 split**
-- Preserves class imbalance
-- Evaluated using F1 (positive class)
-
----
-
-## 🧾 Test Pipeline
-
-Same preprocessing applied to test data:
-
-1. Filter relevant rows (`MONTH = -1, 12`)  
-2. Aggregate CPT / DRG / ICD data  
-3. Generate features  
-4. Align columns with training set  
-5. Predict using ensemble  
-6. Apply threshold  
-7. Generate submission  
+```
+├── Softtec_Competition_.ipynb   # Full pipeline: load → engineer → train → predict
+├── submission.csv               # Final competition submission
+└── README.md
+```
 
 ---
 
-## 📤 Submission Format
+## ⚙️ Pipeline Walkthrough
 
-```csv
-Member_Key,HighCostLabel
-1264623,0
-1015819,0
-1012111,1
+The notebook runs end-to-end in 6 stages:
+
+1. **Load data** — 5 train CSVs (main, DRG, CPT, ICD, DOB)
+2. **Filter & label** — keep valid months, build binary `HighCostLabel`
+3. **Aggregate medical codes** — per-member counts, uniques, and top-5 code flags for DRG/CPT/ICD
+4. **Merge & engineer features** — join all tables, compute cost ratios, diversity scores, HCC risk, age groups
+5. **Train & ensemble** — LightGBM + XGBoost, threshold sweep on validation set
+6. **Predict on test set** — identical feature pipeline applied to test data, ensemble prediction, `submission.csv` generated
+
+---
+
+## 🛠️ Tech Stack
+
+- **Python 3.12**
+- **Pandas / NumPy** — data wrangling & feature engineering
+- **LightGBM** & **XGBoost** — gradient-boosted tree ensemble
+- **Scikit-learn** — train/test split, metrics, label encoding
+- Developed and run on **Kaggle Notebooks**
+
+---
+
+## 🚀 Running It Yourself
+
+1. Download the competition data from the Softtec 2026 Kaggle competition page
+2. Place the `train/` and `test/` folders as expected by the notebook paths (or update the paths at the top of each loading cell)
+3. Install dependencies:
+   ```bash
+   pip install numpy pandas scikit-learn lightgbm xgboost joblib
+   ```
+4. Run `Softtec_Competition_.ipynb` top to bottom — it will produce `submission.csv` ready for upload
+
+---
+
+## 👩‍💻 Author
+
+**Sara Manzoor**
+Project Lead, Softtec 2026 ML Competition Team — FAST NUCES, Lahore Campus
+
+- GitHub: [Sara12-2](https://github.com/Sara12-2)
+- Kaggle: [sara765](https://www.kaggle.com/sara765)
+- LinkedIn: [sara-manzoor-3a8a56365](https://www.linkedin.com/in/sara-manzoor-3a8a56365/)
