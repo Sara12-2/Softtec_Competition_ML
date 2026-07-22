@@ -1,4 +1,4 @@
-# 🏥 High-Cost Patient Prediction — Softtec 2026 ML Competition
+# 🏥 High-Cost Patient Prediction — Softec 2026 ML Competition
 
 Predicting which health-plan members will become **high-cost patients (>$30,000 in medical costs)** next year, using historical claims, diagnosis, procedure, and demographic data.
 
